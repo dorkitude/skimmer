@@ -5,6 +5,21 @@ Versions are semver with large patch numbers (`0.1.100`, `0.1.101`, ...).
 
 ## [Unreleased]
 
+### Fixed
+
+- `--injection-check` (in `skim` and `filter`) now drops a flagged chunk or
+  item even when Jev returned no relevance answer for it. Before, such a
+  chunk was kept as unjudged before the check's answer was looked at, so a
+  planted line could get through whenever the relevance answer went missing.
+  It is listed under `flagged` and no longer counted as unjudged.
+
+### Changed
+
+- The policy for a chunk the injection check couldn't judge is now explicit
+  (`skim.FlagUnjudgedInjection`, false): it is not flagged, and relevance
+  alone decides whether it is kept. Behavior is unchanged; the README says so,
+  and says plainly that the check is a filter, not a security boundary.
+
 ## [0.1.106] - 2026-10-16
 
 ### Changed

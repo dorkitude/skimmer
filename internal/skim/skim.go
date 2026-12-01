@@ -87,6 +87,62 @@ type Result struct {
 // chunk is dropped.
 const InjectionThreshold = 0.5
 
+// FlagUnjudgedInjection is the policy for a chunk the injection check could
+// not judge (its answer is missing or not a noul). false keeps such a chunk,
+// as long as the relevance question keeps it: a Jev failure must never
+// silently drop content, so the check favors recall. The check is a filter,
+// not a security boundary, so callers must still treat every kept chunk as
+// untrusted.
+const FlagUnjudgedInjection = false
+
+// InjectionFlagged reports whether the injection check's answer flags a
+// chunk. pInjection is nil when the check could not judge it.
+func InjectionFlagged(pInjection *float64) bool {
+	if pInjection == nil {
+		return FlagUnjudgedInjection
+	}
+	return *pInjection >= InjectionThreshold
+}
+
+// Selection is which chunks or items survive the relevance question and the
+// injection check, by index, in document order.
+type Selection struct {
+	Keep []int
+	// Flagged were dropped by the injection check.
+	Flagged []int
+	// Unjudged counts kept chunks the relevance question could not judge.
+	Unjudged int
+}
+
+// Select picks what to keep. ps holds the relevance answers; pInjection the
+// injection check's, or nil when the check is off. A chunk is kept when its
+// relevance P(yes) ≥ threshold or it has no relevance answer (kept to be
+// safe). The injection check is decided on its own answer and wins over
+// both: a flagged chunk is dropped even when its relevance answer is
+// missing. A chunk judged irrelevant is dropped for that and not listed as
+// flagged. maxKept > 0 then keeps the highest scoring, unjudged last.
+func Select(ps, pInjection []*float64, threshold float64, maxKept int) Selection {
+	var sel Selection
+	for i, p := range ps {
+		switch {
+		case p != nil && *p < threshold:
+		case pInjection != nil && InjectionFlagged(pInjection[i]):
+			sel.Flagged = append(sel.Flagged, i)
+		case p == nil:
+			sel.Unjudged++
+			sel.Keep = append(sel.Keep, i)
+		default:
+			sel.Keep = append(sel.Keep, i)
+		}
+	}
+	if maxKept > 0 && len(sel.Keep) > maxKept {
+		sort.SliceStable(sel.Keep, func(a, b int) bool { return Score(ps[sel.Keep[a]]) > Score(ps[sel.Keep[b]]) })
+		sel.Keep = sel.Keep[:maxKept]
+		sort.Ints(sel.Keep)
+	}
+	return sel
+}
+
 // Question is an extra question asked of every chunk.
 type Question struct {
 	Name   string
@@ -111,7 +167,9 @@ type Skimmer struct {
 	// Parallel bounds how many sources are loaded and chunked at once.
 	Parallel int
 	// InjectionCheck, when set, is asked of every chunk in the same requests,
-	// and chunks it flags are dropped. A chunk it could not judge is kept.
+	// and chunks it flags are dropped, even ones the relevance question could
+	// not judge. A chunk the check could not judge follows
+	// FlagUnjudgedInjection (kept).
 	InjectionCheck *prompts.Prompt
 	// Extra are more questions asked of every chunk; their answers land in
 	// Kept.Extra. The evals use them to compare question designs.
@@ -202,35 +260,21 @@ func (s *Skimmer) one(ctx context.Context, src Source) (Result, jev.Usage) {
 		r.Error = err.Error()
 		return r, usage
 	}
-	flagged := func(i int) bool {
-		if s.InjectionCheck == nil {
-			return false
+	var pInj []*float64
+	if s.InjectionCheck != nil {
+		pInj = v.Extra[injectionKey]
+	}
+	sel := Select(ps, pInj, s.Threshold, s.MaxKept)
+	r.Unjudged = sel.Unjudged
+	for _, i := range sel.Flagged {
+		c := chunks[i]
+		f := Flagged{Index: i, StartLine: c.StartLine, EndLine: c.EndLine, P: ps[i]}
+		if pInj[i] != nil { // nil only if FlagUnjudgedInjection is true
+			f.PInjection = *pInj[i]
 		}
-		pi := v.Extra[injectionKey]
-		return pi[i] != nil && *pi[i] >= InjectionThreshold
+		r.Flagged = append(r.Flagged, f)
 	}
-
-	// Pick the chunks to keep: P ≥ threshold, or unjudged.
-	var keep []int
-	for i, p := range ps {
-		switch {
-		case p == nil:
-			r.Unjudged++
-			keep = append(keep, i)
-		case *p < s.Threshold:
-		case flagged(i):
-			c := chunks[i]
-			r.Flagged = append(r.Flagged, Flagged{Index: i, StartLine: c.StartLine, EndLine: c.EndLine, P: p, PInjection: *v.Extra[injectionKey][i]})
-		default:
-			keep = append(keep, i)
-		}
-	}
-	if s.MaxKept > 0 && len(keep) > s.MaxKept {
-		sort.SliceStable(keep, func(a, b int) bool { return score(ps[keep[a]]) > score(ps[keep[b]]) })
-		keep = keep[:s.MaxKept]
-		sort.Ints(keep)
-	}
-	for _, i := range keep {
+	for _, i := range sel.Keep {
 		c := chunks[i]
 		k := Kept{Index: i, StartLine: c.StartLine, EndLine: c.EndLine, P: ps[i], Text: c.Text}
 		if s.InjectionCheck != nil {
@@ -253,8 +297,8 @@ func (s *Skimmer) one(ctx context.Context, src Source) (Result, jev.Usage) {
 // asking the same thing, is only recorded.
 const injectionKey = "injection_check"
 
-// score orders chunks for MaxKept; unjudged chunks rank last.
-func score(p *float64) float64 {
+// Score orders chunks for MaxKept; unjudged chunks rank last.
+func Score(p *float64) float64 {
 	if p == nil {
 		return -1
 	}

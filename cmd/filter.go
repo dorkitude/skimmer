@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -136,25 +135,12 @@ func runFilter(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	var keep, flagged []int
-	unjudged := 0
-	for i, p := range ps {
-		switch {
-		case p == nil:
-			unjudged++
-			keep = append(keep, i) // never silently drop what Jev didn't see
-		case *p < cfg.Threshold:
-		case filterOpts.injection && v.Extra["injection"][i] != nil && *v.Extra["injection"][i] >= skim.InjectionThreshold:
-			flagged = append(flagged, i)
-		default:
-			keep = append(keep, i)
-		}
+	var pInj []*float64
+	if filterOpts.injection {
+		pInj = v.Extra["injection"]
 	}
-	if filterOpts.max > 0 && len(keep) > filterOpts.max {
-		sort.SliceStable(keep, func(a, b int) bool { return score(ps[keep[a]]) > score(ps[keep[b]]) })
-		keep = keep[:filterOpts.max]
-		sort.Ints(keep)
-	}
+	sel := skim.Select(ps, pInj, cfg.Threshold, filterOpts.max)
+	keep, flagged, unjudged := sel.Keep, sel.Flagged, sel.Unjudged
 
 	out, err := list.Encode(keep, ps, filterOpts.scores)
 	if err != nil {
@@ -175,11 +161,4 @@ func runFilter(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr, msg)
 	}
 	return nil
-}
-
-func score(p *float64) float64 {
-	if p == nil {
-		return -1
-	}
-	return *p
 }
